@@ -74,11 +74,12 @@ def open_tunnel(binary,*,timeout=120,attempt_timeout=40,factory=subprocess.Popen
     raise RuntimeError('Could not create HTTPS tunnel within its bounded retries. The voice model was not started.')
 
 
-def main(root,source_revision,pairing,complete):
+def main(root,source_revision,pairing,complete,progress=lambda phase:None):
     if pairing['provider']!='colab':raise RuntimeError('Open Try Colab before running this notebook.')
     import requests
     import torch
     if not torch.cuda.is_available():raise RuntimeError('Choose Runtime > Change runtime type > T4 GPU, then run again.')
+    if not re.search(r'\bT4\b',torch.cuda.get_device_name(0)):raise RuntimeError('The allocated GPU is not T4; no voice model was loaded.')
     token='ov-'+secrets.token_hex(32);nonce=pairing['nonce']
     env={**os.environ,'ORPHEUS_VOICE_TOKEN':token,'ORPHEUS_SETUP_NONCE':nonce,'PYTHONUNBUFFERED':'1'}
     headers={'Authorization':'Bearer '+token}
@@ -90,8 +91,10 @@ def main(root,source_revision,pairing,complete):
     worker=tunnel=None
     try:
         print('Creating the authenticated HTTPS route before loading the GPU model.',flush=True)
+        progress('tunnel')
         tunnel,origin=open_tunnel(binary)
         print('Loading the pinned OmniVoice model on GPU. The first download can take several minutes.',flush=True)
+        progress('model')
         worker=subprocess.Popen([sys.executable,'-m','setup.colab_runtime'],cwd=root,env=env)
         deadline=time.monotonic()+900
         while True:
@@ -116,6 +119,8 @@ def main(root,source_revision,pairing,complete):
     finally:
         stop(tunnel);stop(worker)
         print('Voice process stopped; its model memory and tunnel were released.',flush=True)
+        try:progress('stopped')
+        except Exception:pass # Expired/disconnected extension must not block cleanup.
 
 
 if __name__=='__main__':raise SystemExit('Run the reviewed Orpheus Voice Colab notebook.')
