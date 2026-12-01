@@ -18,7 +18,7 @@ def protect(web, token, nonce, provider):
     @web.middleware('http')
     async def authenticate(request,call_next):
         supplied=request.headers.get('authorization','')
-        if len(supplied)>100 or not hmac.compare_digest(supplied,'Bearer '+token):
+        if len(supplied)>100 or not hmac.compare_digest(supplied.encode('utf8'),('Bearer '+token).encode('ascii')):
             return JSONResponse({'detail':'Worker authentication required'},401,headers={'Cache-Control':'no-store'})
         response=await call_next(request)
         response.headers['Cache-Control']='no-store'

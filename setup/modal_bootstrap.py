@@ -5,6 +5,7 @@ from pathlib import Path
 import secrets
 import subprocess
 import sys
+import tempfile
 import time
 
 
@@ -22,6 +23,12 @@ def main(root, source_revision, pairing, complete):
         if probe.returncode:
             print('Open the Modal login link below and authorize this deployment.',flush=True)
             subprocess.run([sys.executable,'-m','modal','token','new','--expires-in','1h'],check=True,env=env,timeout=600)
+    # A named app-scoped secret is safe to reference when prepare/GPU import
+    # this module without the web container's authentication environment.
+    with tempfile.TemporaryDirectory(prefix='orpheus-auth-')as directory:
+        path=Path(directory)/'secret.json'
+        path.write_text(json.dumps({k:env[k]for k in ['ORPHEUS_VOICE_TOKEN','ORPHEUS_SETUP_NONCE']}),encoding='utf8')
+        subprocess.run([sys.executable,'-m','modal','secret','create',env.get('ORPHEUS_MODAL_APP','orpheus-voice')+'-auth','--from-json',str(path),'--force'],check=True,env=env,timeout=60)
     for args,label,timeout in [(['run','setup/modal_app.py'],'Preparing pinned model weights (one time)',1200),
                                (['deploy','setup/modal_app.py'],'Deploying your durable Modal endpoint',600)]:
         print(label,flush=True)

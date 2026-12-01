@@ -108,7 +108,7 @@ class Voice:
 
 
 # Keep lightweight coordination near Modal's default RPC/Dict routing. GPU placement stays flexible.
-@app.function(image=web_image, cpu=.25, memory=512, region="us-east", secrets=[modal.Secret.from_dict({"ORPHEUS_VOICE_TOKEN": os.environ["ORPHEUS_VOICE_TOKEN"], "ORPHEUS_SETUP_NONCE": os.environ["ORPHEUS_SETUP_NONCE"]})], min_containers=0, max_containers=1, scaledown_window=30, timeout=30)
+@app.function(image=web_image, cpu=.25, memory=512, region="us-east", secrets=[modal.Secret.from_name(os.environ.get("ORPHEUS_MODAL_APP", "orpheus-voice")+"-auth")], min_containers=0, max_containers=1, scaledown_window=30, timeout=30)
 @modal.concurrent(max_inputs=16)
 @modal.asgi_app()
 def api():
