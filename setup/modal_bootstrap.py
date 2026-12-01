@@ -9,7 +9,7 @@ import tempfile
 import time
 
 
-def main(root, source_revision, pairing, complete):
+def main(root, source_revision, pairing, complete,progress=lambda phase:None):
     import modal
     nonce=pairing['nonce']
     if pairing['provider'] != 'modal':
@@ -21,6 +21,7 @@ def main(root, source_revision, pairing, complete):
     if not env.get('MODAL_TOKEN_ID'):
         probe=subprocess.run([sys.executable,'-m','modal','profile','current'],capture_output=True,env=env,timeout=20)
         if probe.returncode:
+            progress('modal_login')
             print('Open the Modal login link below and authorize this deployment.',flush=True)
             subprocess.run([sys.executable,'-m','modal','token','new','--expires-in','1h'],check=True,env=env,timeout=600)
     # A named app-scoped secret is safe to reference when prepare/GPU import
@@ -32,9 +33,11 @@ def main(root, source_revision, pairing, complete):
     for args,label,timeout in [(['run','setup/modal_app.py'],'Preparing pinned model weights (one time)',1200),
                                (['deploy','setup/modal_app.py'],'Deploying your durable Modal endpoint',600)]:
         print(label,flush=True)
+        progress('preparing'if args[0]=='run'else'deploying')
         subprocess.run([sys.executable,'-m','modal',*args],cwd=root,env=env,check=True,timeout=timeout)
     endpoint=modal.Function.from_name(env.get('ORPHEUS_MODAL_APP','orpheus-voice'),'api').get_web_url()
     import requests
+    progress('verifying')
     for attempt in range(3):
         try:
             r=requests.get(endpoint+'/v1/health',headers={'Authorization':'Bearer '+env['ORPHEUS_VOICE_TOKEN']},timeout=20)
