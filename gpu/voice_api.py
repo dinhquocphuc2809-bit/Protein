@@ -226,6 +226,10 @@ def create_api(store, worker, call_from_id, revision):
             value = await call_from_id(entry['call']).get.aio(timeout=wait)
         except TimeoutError:
             return JSONResponse({'state': 'pending'}, 202)
+        except HTTPException:
+            # Colab keeps request identities after evicting old audio. Preserve
+            # its terminal 410 instead of hiding expiry behind a generic 502.
+            raise
         except Exception:
             return JSONResponse({'state': 'failed', 'error': 'Voice synthesis failed; retry with a shorter cue or reference'}, 502)
         await lookup(call_id)

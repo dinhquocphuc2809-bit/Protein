@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 
 CLOUDFLARED_URL='https://github.com/cloudflare/cloudflared/releases/download/2026.11.2/cloudflared-linux-amd64'
 CLOUDFLARED_SHA256='56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf'
@@ -46,6 +47,33 @@ def stop(process):
         except subprocess.TimeoutExpired:process.kill();process.wait(timeout=5)
 
 
+def open_tunnel(binary,*,timeout=120,attempt_timeout=40,factory=subprocess.Popen,clock=time.monotonic,pause=time.sleep):
+    """Retry only quick-tunnel creation; no model or synthesis exists here."""
+    deadline=clock()+timeout
+    for attempt in range(1,4):
+        if clock()>=deadline:break
+        process=factory([str(binary),'tunnel','--url','http://127.0.0.1:8787','--no-autoupdate','--protocol','http2'],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+        found=threading.Event();urls=[];errors=deque(maxlen=4)
+        def read_output(proc=process,event=found,results=urls,diagnostics=errors):
+            for line in proc.stdout:
+                # Quick tunnel hostnames contain hyphens. Never mistake the
+                # api.trycloudflare.com management URL for a voice endpoint.
+                match=re.search(r'https://[a-z0-9]+-[a-z0-9-]+\.trycloudflare\.com',line)
+                if match and not results:results.append(match.group());event.set()
+                if re.search(r'\bERR\b|error|failed|timed out',line,re.I):
+                    diagnostics.append(re.sub(r'(?i)(token|password|secret)[=: ]+[^ ,]+',r'\1=[redacted]',line.strip())[:200])
+        threading.Thread(target=read_output,daemon=True).start()
+        attempt_end=min(deadline,clock()+attempt_timeout)
+        while not found.is_set()and process.poll()is None and clock()<attempt_end:
+            found.wait(min(.25,max(0,attempt_end-clock())))
+        if found.is_set()and process.poll()is None:return process,urls[0]
+        code=process.poll();stop(process)
+        detail=errors[-1]if errors else 'No public tunnel URL was announced'
+        print('Tunnel attempt '+str(attempt)+' failed (exit '+str(code)+'): '+detail,flush=True)
+        if clock()<deadline and attempt<3:pause(min(deadline-clock(),attempt*2))
+    raise RuntimeError('Could not create HTTPS tunnel within its bounded retries. The voice model was not started.')
+
+
 def main(root,source_revision,pairing,complete):
     if pairing['provider']!='colab':raise RuntimeError('Open Try Colab before running this notebook.')
     import requests
@@ -61,10 +89,13 @@ def main(root,source_revision,pairing,complete):
         binary.write_bytes(response.content);binary.chmod(0o700)
     worker=tunnel=None
     try:
+        print('Creating the authenticated HTTPS route before loading the GPU model.',flush=True)
+        tunnel,origin=open_tunnel(binary)
         print('Loading the pinned OmniVoice model on GPU. The first download can take several minutes.',flush=True)
         worker=subprocess.Popen([sys.executable,'-m','setup.colab_runtime'],cwd=root,env=env)
         deadline=time.monotonic()+900
         while True:
+            if tunnel.poll()is not None:raise RuntimeError('Tunnel ended during model startup; retry the setup cell.')
             if worker.poll()is not None:raise RuntimeError('Voice runtime stopped before it was ready; inspect the output above.')
             try:
                 response=requests.get('http://127.0.0.1:8787/v1/health',headers=headers,timeout=2)
@@ -72,15 +103,6 @@ def main(root,source_revision,pairing,complete):
             except requests.RequestException:pass
             if time.monotonic()>deadline:raise RuntimeError('Model startup exceeded 15 minutes')
             time.sleep(2)
-        tunnel=subprocess.Popen([str(binary),'tunnel','--url','http://127.0.0.1:8787','--no-autoupdate','--protocol','http2'],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
-        found=threading.Event();endpoints=[]
-        def read_tunnel():
-            for line in tunnel.stdout:
-                match=re.search(r'https://[a-z0-9-]+\.trycloudflare\.com',line)
-                if match and not endpoints:endpoints.append(match.group());found.set()
-        threading.Thread(target=read_tunnel,daemon=True).start()
-        if not found.wait(timeout=60):raise RuntimeError('Could not create HTTPS tunnel; retry this session.')
-        origin=endpoints[0]
         wait_tunnel(origin,headers,nonce)
         complete(provider='colab',nonce=nonce,endpoint=origin,bearer=token)
         print('Connected. Keep this cell running while using the voice. Stop the cell to unload the model and close the tunnel. Disconnect/delete the Colab runtime to release its allocated GPU.',flush=True)
