@@ -13,6 +13,32 @@ CLOUDFLARED_URL='https://github.com/cloudflare/cloudflared/releases/download/202
 CLOUDFLARED_SHA256='56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf'
 
 
+def wait_tunnel(origin,headers,nonce,*,timeout=120,session=None,clock=time.monotonic,pause=time.sleep):
+    """New quick-tunnel DNS may initially be negatively cached by the runtime.
+
+    Retry health only, never restart the model/tunnel or replay synthesis.
+    A wall-clock deadline bounds the whole sequence, including HTTP waits.
+    """
+    import requests
+    session=session or requests
+    deadline=clock()+timeout;attempt=0;last='not ready'
+    while clock()<deadline:
+        attempt+=1
+        try:
+            response=session.get(origin+'/v1/health',headers=headers,timeout=max(.1,min(8,deadline-clock())))
+            response.raise_for_status()
+            if response.json().get('setup_nonce')!=nonce:raise RuntimeError('Tunnel belongs to a different runtime')
+            return
+        except requests.RequestException as error:
+            last=type(error).__name__
+            # Only the first diagnostic contains detail; no credential headers
+            # or body are logged. The URL has no user token/query parameters.
+            if attempt==1:print('Waiting for tunnel routing: '+last+' · '+str(error)[:250],flush=True)
+        remaining=deadline-clock()
+        if remaining>0:pause(min(remaining,min(6,attempt*2)))
+    raise RuntimeError('Tunnel health deadline exceeded after '+str(attempt)+' attempts ('+last+'). No GPU/model restart was attempted.')from None
+
+
 def stop(process):
     if process and process.poll()is None:
         process.terminate()
@@ -55,14 +81,7 @@ def main(root,source_revision,pairing,complete):
         threading.Thread(target=read_tunnel,daemon=True).start()
         if not found.wait(timeout=60):raise RuntimeError('Could not create HTTPS tunnel; retry this session.')
         origin=endpoints[0]
-        for attempt in range(12):
-            try:
-                response=requests.get(origin+'/v1/health',headers=headers,timeout=8);response.raise_for_status()
-                if response.json().get('setup_nonce')!=nonce:raise RuntimeError('Tunnel belongs to a different runtime')
-                break
-            except requests.RequestException:
-                if attempt==11:raise RuntimeError('Tunnel is not reachable from this runtime')from None
-                time.sleep(2)
+        wait_tunnel(origin,headers,nonce)
         complete(provider='colab',nonce=nonce,endpoint=origin,bearer=token)
         print('Connected. Keep this cell running while using the voice. Stop the cell to unload the model and close the tunnel. Disconnect/delete the Colab runtime to release its allocated GPU.',flush=True)
         session_end=time.monotonic()+2*3600
