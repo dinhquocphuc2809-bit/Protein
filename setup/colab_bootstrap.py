@@ -1,5 +1,6 @@
 """Explicit interactive GPU session with a pinned, authenticated HTTPS tunnel."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -47,11 +48,30 @@ def stop(process):
         except subprocess.TimeoutExpired:process.kill();process.wait(timeout=5)
 
 
-def open_tunnel(binary,*,timeout=120,attempt_timeout=40,factory=subprocess.Popen,clock=time.monotonic,pause=time.sleep):
-    """Retry only quick-tunnel creation; no model or synthesis exists here."""
+def open_tunnel(binary,*,timeout=240,attempt_timeout=40,factory=subprocess.Popen,clock=time.monotonic,pause=time.sleep,cooldown_path=None,jitter=lambda:secrets.randbelow(501)/100):
+    """Bounded provisioning, with cooldown on 429 (also across notebook reruns).
+
+    No model exists yet. Never rotate IPs/providers to evade a service limit.
+    The caller opts into a runtime-local cooldown file; no credentials go in it.
+    """
     deadline=clock()+timeout
-    for attempt in range(1,4):
-        if clock()>=deadline:break
+    not_before=0;rate_count=0;limited=False
+    if cooldown_path is not None:
+        try:
+            saved=json.loads(Path(cooldown_path).read_text())
+            not_before=float(saved['not_before']);rate_count=min(4,max(0,int(saved['rate_count'])))
+            # Monotonic timestamps are local to this VM; reject stale/corrupt data.
+            if not 0<=not_before-clock()<=90:not_before=0;rate_count=0
+        except (OSError,ValueError,KeyError,TypeError):pass
+    def remember():
+        if cooldown_path is not None:
+            Path(cooldown_path).write_text(json.dumps({'not_before':not_before,'rate_count':rate_count}))
+    for attempt in range(1,6):
+        delay=max(0,not_before-clock())
+        if delay:
+            print('Tunnel service is rate limited (HTTP 429); waiting '+str(round(delay))+'s before retry. The voice model is not loaded.',flush=True)
+            pause(min(delay,max(0,deadline-clock())))
+        if deadline-clock()<1:break
         process=factory([str(binary),'tunnel','--url','http://127.0.0.1:8787','--no-autoupdate','--protocol','http2'],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
         found=threading.Event();urls=[];errors=deque(maxlen=4)
         def read_output(proc=process,event=found,results=urls,diagnostics=errors):
@@ -60,17 +80,32 @@ def open_tunnel(binary,*,timeout=120,attempt_timeout=40,factory=subprocess.Popen
                 # api.trycloudflare.com management URL for a voice endpoint.
                 match=re.search(r'https://[a-z0-9]+-[a-z0-9-]+\.trycloudflare\.com',line)
                 if match and not results:results.append(match.group());event.set()
-                if re.search(r'\bERR\b|error|failed|timed out',line,re.I):
+                if re.search(r'\bERR\b|error|failed|timed out|status\s+429',line,re.I):
                     diagnostics.append(re.sub(r'(?i)(token|password|secret)[=: ]+[^ ,]+',r'\1=[redacted]',line.strip())[:200])
-        threading.Thread(target=read_output,daemon=True).start()
-        attempt_end=min(deadline,clock()+attempt_timeout)
-        while not found.is_set()and process.poll()is None and clock()<attempt_end:
-            found.wait(min(.25,max(0,attempt_end-clock())))
-        if found.is_set()and process.poll()is None:return process,urls[0]
-        code=process.poll();stop(process)
+        reader=threading.Thread(target=read_output,daemon=True);reader.start()
+        keep=False
+        try:
+            attempt_end=min(deadline,clock()+attempt_timeout)
+            while not found.is_set()and process.poll()is None and clock()<attempt_end:
+                pause(min(.1,max(0,attempt_end-clock())))
+            if found.is_set()and process.poll()is None:
+                not_before=0;rate_count=0;remember();keep=True
+                return process,urls[0]
+            code=process.poll()
+        finally:
+            if not keep:
+                stop(process);reader.join(timeout=1)
         detail=errors[-1]if errors else 'No public tunnel URL was announced'
+        diagnostics='\n'.join(errors)
         print('Tunnel attempt '+str(attempt)+' failed (exit '+str(code)+'): '+detail,flush=True)
-        if clock()<deadline and attempt<3:pause(min(deadline-clock(),attempt*2))
+        if re.search(r'(?:status\s*|HTTP\s*)429\b',diagnostics,re.I):
+            limited=True;rate_count+=1
+            not_before=clock()+min(80,20*2**min(rate_count-1,2))+max(0,min(5,jitter()));remember()
+        elif re.search(r'(?:status\s*|HTTP\s*)(?:401|403)\b',diagnostics,re.I):
+            raise RuntimeError('Tunnel service denied provisioning. The voice model was not started; inspect the service error above.')
+        elif clock()<deadline and attempt<5:pause(min(deadline-clock(),attempt*2))
+    if limited:
+        raise RuntimeError('Cloudflare Quick Tunnel remained rate limited (HTTP 429) within the bounded wait. The voice model was not started. Wait before trying again, or use the saved Modal connection. Re-running immediately does not clear the service limit.')
     raise RuntimeError('Could not create HTTPS tunnel within its bounded retries. The voice model was not started.')
 
 
@@ -92,7 +127,7 @@ def main(root,source_revision,pairing,complete,progress=lambda phase:None):
     try:
         print('Creating the authenticated HTTPS route before loading the GPU model.',flush=True)
         progress('tunnel')
-        tunnel,origin=open_tunnel(binary)
+        tunnel,origin=open_tunnel(binary,cooldown_path=Path(root)/'.tunnel-cooldown.json')
         print('Loading the pinned OmniVoice model on GPU. The first download can take several minutes.',flush=True)
         progress('model')
         worker=subprocess.Popen([sys.executable,'-m','setup.colab_runtime'],cwd=root,env=env)
