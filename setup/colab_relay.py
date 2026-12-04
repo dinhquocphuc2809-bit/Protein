@@ -3,11 +3,12 @@
 Only reviewed voice paths from the authenticated relay reach fixed loopback.
 No browser JavaScript, tunnel, arbitrary host, shell commands from the relay.
 """
-import asyncio,json,os,re,secrets,subprocess,sys,time
+import asyncio,json,os,queue,re,secrets,signal,subprocess,sys,tempfile,threading,time
 from pathlib import Path
 import httpx
 
 class RelayRevoked(RuntimeError):pass
+READY='ORPHEUS_RELAY_READY_V1'
 
 async def deliver(network,url,headers,content,*,deadline,clock=time.monotonic,pause=asyncio.sleep):
     """Retry only delivery of the same computed bytes; never re-run synthesis."""
@@ -52,6 +53,7 @@ async def serve(config,on_ready=None,on_transport=None):
                 if time.monotonic()-started>600:raise RuntimeError('Model startup deadline exceeded')
                 await asyncio.sleep(1)
             print('Ready. Keep this interactive session running while using its voice.',flush=True)
+            print(READY,flush=True)
             if on_ready:completion=asyncio.create_task(asyncio.to_thread(on_ready))
             async def handle(job):
                 method,path=job['method'],job['path']
@@ -105,11 +107,57 @@ def run(root,pairing,complete,progress=lambda phase:None):
     match=re.fullmatch(r'https://ubuntu-a1\.tail5dab10\.ts\.net/voice-relay/sessions/([a-f0-9]{32})',endpoint)
     if not match or grant['session']!=match[1]:raise ValueError('Invalid paired relay endpoint')
     config={'origin':'https://ubuntu-a1.tail5dab10.ts.net/voice-relay','session':grant['session'],'worker':grant['worker_bearer'],'nonce':pairing['nonce'],'root':str(root),'max_seconds':7200}
+    process=None
     try:
         progress('tunnel')
-        def ready():
-            complete(provider='colab',nonce=pairing['nonce'],endpoint=endpoint,bearer=grant['worker_bearer'])
-        asyncio.run(serve(config,ready,lambda:progress('model')))
+        # Jupyter already owns an event loop. The network agent therefore runs
+        # outside the kernel, and continues routing health while this main
+        # notebook thread waits for the extension's ready confirmation.
+        with tempfile.TemporaryDirectory(prefix='.voice-relay-',dir=root) as directory:
+            path=Path(directory)/'worker.json';path.write_text(json.dumps(config));path.chmod(0o600)
+            process=subprocess.Popen([sys.executable,'-u','-m','setup.colab_relay',str(path)],cwd=root,env={**os.environ,'PYTHONUNBUFFERED':'1'},stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,start_new_session=True)
+            confirmed=False;lines=queue.Queue(maxsize=256);deadline=time.monotonic()+7260
+            def read_output():
+                try:
+                    for line in process.stdout:lines.put(line)
+                finally:lines.put(None)
+            threading.Thread(target=read_output,daemon=True).start()
+            try:
+                while time.monotonic()<deadline:
+                    try:line=lines.get(timeout=1)
+                    except queue.Empty:
+                        if process.poll() is not None:break
+                        continue
+                    if line is None:break
+                    if line.strip()==READY:
+                        if not confirmed:
+                            complete(provider='colab',nonce=pairing['nonce'],endpoint=endpoint,bearer=grant['worker_bearer']);confirmed=True
+                    else:
+                        print(line,end='',flush=True)
+                        if line.startswith('Colab: authenticated outbound relay reached;'):progress('model')
+                else:raise RuntimeError('Colab session reached its maximum duration.')
+            finally:code=stop_group(process)
+            if code!=0:raise RuntimeError('Colab voice session ended unexpectedly; inspect the output above.')
     finally:
         try:progress('stopped')
         except Exception:pass
+
+def stop_group(process):
+    # Each agent is launched in its own POSIX session. Model children inherit
+    # that group, so even a stuck/abrupt agent cannot leave GPU work orphaned.
+    try:os.killpg(process.pid,signal.SIGTERM)
+    except ProcessLookupError:pass
+    try:return process.wait(timeout=12)
+    except subprocess.TimeoutExpired:
+        try:os.killpg(process.pid,signal.SIGKILL)
+        except ProcessLookupError:pass
+        return process.wait(timeout=5)
+
+async def cli(config):
+    task=asyncio.create_task(serve(config));loop=asyncio.get_running_loop()
+    loop.add_signal_handler(signal.SIGTERM,task.cancel)
+    try:await task
+    except asyncio.CancelledError:print('Colab: session stopped.',flush=True)
+
+if __name__=='__main__':
+    asyncio.run(cli(json.loads(Path(sys.argv[1]).read_text())))
