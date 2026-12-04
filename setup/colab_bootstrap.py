@@ -115,6 +115,9 @@ def main(root,source_revision,pairing,complete,progress=lambda phase:None):
     import torch
     if not torch.cuda.is_available():raise RuntimeError('Choose Runtime > Change runtime type > T4 GPU, then run again.')
     if not re.search(r'\bT4\b',torch.cuda.get_device_name(0)):raise RuntimeError('The allocated GPU is not T4; no voice model was loaded.')
+    if pairing.get('relay'):
+        from setup.colab_relay import run
+        return run(root,pairing,complete,progress)
     token='ov-'+secrets.token_hex(32);nonce=pairing['nonce']
     env={**os.environ,'ORPHEUS_VOICE_TOKEN':token,'ORPHEUS_SETUP_NONCE':nonce,'PYTHONUNBUFFERED':'1'}
     headers={'Authorization':'Bearer '+token}
